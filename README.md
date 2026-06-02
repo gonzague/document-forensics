@@ -59,13 +59,20 @@ uv run python forensics.py document.docx
 
 # Rapport en anglais
 uv run python forensics.py chemin/ --lang en
+uv run python forensics.py chemin/ --lang=en
 
 # Désactiver l'affichage terminal enrichi
 uv run python forensics.py chemin/ --no-rich
 ```
 
-> La langue est auto-détectée via `$LANG`. Vous pouvez forcer avec `--lang fr` ou `--lang en`.
+> La langue est auto-détectée via `$LANGUAGE` puis `$LANG`. Vous pouvez forcer avec `--lang fr` ou `--lang en`.
 > Pour ajouter une langue, créez un fichier `lang/xx.yml` en suivant le modèle de `lang/fr.yml`.
+
+## Tests
+
+```bash
+uv run python -m unittest discover -s tests -v
+```
 
 ## Exemple de rapport
 

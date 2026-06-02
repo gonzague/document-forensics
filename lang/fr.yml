@@ -21,6 +21,8 @@ fields:
   file: "Fichier"
   type: "Type"
   size: "Taille"
+  severity_short: "Sév."
+  detail: "Détail"
   creator: "Créateur"
   creator_software: "Créateur (logiciel)"
   original_creator: "Créateur original"

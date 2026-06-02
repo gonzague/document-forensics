@@ -7,12 +7,13 @@ Extrait les métadonnées, détecte les anomalies et génère des rapports multi
 
 import argparse
 import glob
+from html import escape as html_escape
 import locale
 import os
 import re
 import zipfile
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -68,15 +69,30 @@ def t(key: str, **kwargs) -> str:
     return str(val) if not isinstance(val, (dict, list)) else key
 
 
+def _normalize_language_code(raw: str | None) -> str:
+    """Normalise une locale système en code langue supporté."""
+    if not raw:
+        return ""
+    lang = raw.strip().split(".", 1)[0].split("@", 1)[0]
+    if not lang or lang.upper() in {"C", "POSIX"}:
+        return ""
+    return re.split(r"[-_]", lang, maxsplit=1)[0].lower()
+
+
 def detect_system_language() -> str:
     """Détecte la langue du système."""
+    candidates = []
+    candidates.extend(os.environ.get("LANGUAGE", "").split(":"))
+    candidates.append(os.environ.get("LANG", ""))
     try:
-        lang_env = os.environ.get("LANG", "") or os.environ.get("LANGUAGE", "") or locale.getdefaultlocale()[0] or ""
-        lang_code = lang_env.split("_")[0].lower()
-        if lang_code and (LANG_DIR / f"{lang_code}.yml").exists():
-            return lang_code
+        candidates.append(locale.getlocale()[0] or "")
     except Exception:
         pass
+
+    for candidate in candidates:
+        lang_code = _normalize_language_code(candidate)
+        if lang_code and (LANG_DIR / f"{lang_code}.yml").exists():
+            return lang_code
     return "fr"
 
 
@@ -258,17 +274,63 @@ def analyze_pdf(filepath: str) -> dict:
 
 
 def parse_pdf_date(date_str: str) -> datetime | None:
-    """Parse une date PDF (format D:YYYYMMDDHHmmSS)."""
+    """Parse une date PDF (format D:YYYYMMDDHHmmSSOHH'mm')."""
     if not date_str:
         return None
-    m = re.match(r"D:(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})", date_str)
-    if m:
+    value = str(date_str).strip()
+    if value.startswith("D:"):
+        value = value[2:]
+
+    m = re.match(
+        r"^(\d{4})(\d{2})?(\d{2})?(\d{2})?(\d{2})?(\d{2})?"
+        r"(?:(Z)|([+-])(\d{2})'?(\d{2})'?)?$",
+        value,
+        flags=re.IGNORECASE,
+    )
+    if not m:
+        return None
+
+    try:
+        year = int(m.group(1))
+        month = int(m.group(2) or 1)
+        day = int(m.group(3) or 1)
+        hour = int(m.group(4) or 0)
+        minute = int(m.group(5) or 0)
+        second = int(m.group(6) or 0)
+
+        tzinfo = timezone.utc
+        if m.group(8):
+            offset = timedelta(hours=int(m.group(9) or 0), minutes=int(m.group(10) or 0))
+            if m.group(8) == "-":
+                offset = -offset
+            tzinfo = timezone(offset)
+
         return datetime(
-            int(m.group(1)), int(m.group(2)), int(m.group(3)),
-            int(m.group(4)), int(m.group(5)), int(m.group(6)),
-            tzinfo=timezone.utc,
+            year, month, day, hour, minute, second,
+            tzinfo=tzinfo,
         )
-    return None
+    except ValueError:
+        return None
+
+
+def _safe_int(value: object, default: int = 0) -> int:
+    """Convertit une métadonnée en entier sans interrompre l'analyse."""
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def _pdf_escape(value: object) -> str:
+    """Échappe les valeurs injectées dans les Paragraph ReportLab."""
+    if value is None:
+        return ""
+    return html_escape(str(value), quote=False)
+
+
+def _pdf_bold(value: object) -> str:
+    """Retourne une valeur échappée en gras pour ReportLab."""
+    return f"<b>{_pdf_escape(value)}</b>"
 
 
 def parse_iso_date(date_str: str) -> datetime | None:
@@ -276,7 +338,10 @@ def parse_iso_date(date_str: str) -> datetime | None:
     if not date_str:
         return None
     try:
-        return datetime.fromisoformat(date_str.replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(date_str.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt
     except ValueError:
         return None
 
@@ -405,8 +470,8 @@ def detect_anomalies(analyses: list[dict]) -> list[dict]:
             })
 
         for a in docx_analyses:
-            temps = int(a.get("temps_edition_min", "0") or "0")
-            revisions = int(a.get("revision", "0") or "0")
+            temps = _safe_int(a.get("temps_edition_min"))
+            revisions = _safe_int(a.get("revision"))
             if revisions > 0 and temps > 0:
                 min_par_rev = temps / revisions
                 if min_par_rev < 1:
@@ -779,14 +844,14 @@ def generate_pdf_report(analyses: list[dict], anomalies: list[dict], output_path
     story = []
 
     # ── Header ──
-    story.append(Paragraph(t("report.title"), s_title))
+    story.append(Paragraph(_pdf_escape(t("report.title")), s_title))
     story.append(Paragraph(
-        f"{t('report.date_label')} : {datetime.now().strftime('%d/%m/%Y à %H:%M')}  |  "
-        f"{t('report.docs_analyzed')} : {len(analyses)}", s_subtitle))
+        f"{_pdf_escape(t('report.date_label'))} : {datetime.now().strftime('%d/%m/%Y à %H:%M')}  |  "
+        f"{_pdf_escape(t('report.docs_analyzed'))} : {len(analyses)}", s_subtitle))
     story.append(HRFlowable(width="100%", thickness=1.5, color=colors.HexColor("#1a1a2e")))
 
     # ── Section 1 ──
-    story.append(Paragraph(f"1. {t('sections.summary')}", s_heading))
+    story.append(Paragraph(f"1. {_pdf_escape(t('sections.summary'))}", s_heading))
 
     header = [t("fields.file"), t("fields.type"), t("fields.size"), t("fields.creator_or_software"), t("fields.modification_date"), t("cross.revision_label")]
     table_data = [header]
@@ -816,10 +881,10 @@ def generate_pdf_report(analyses: list[dict], anomalies: list[dict], output_path
     story.append(tbl)
 
     # ── Section 2 : Detail ──
-    story.append(Paragraph(f"2. {t('sections.detail')}", s_heading))
+    story.append(Paragraph(f"2. {_pdf_escape(t('sections.detail'))}", s_heading))
 
     for a in sorted(analyses, key=lambda x: x["fichier"]):
-        story.append(Paragraph(f"<b>{a['fichier']}</b>", s_subheading))
+        story.append(Paragraph(_pdf_bold(a["fichier"]), s_subheading))
         if a["type"] == "DOCX":
             fields = [
                 (t("fields.original_creator"), a.get("createur", t("fields.na"))),
@@ -848,7 +913,7 @@ def generate_pdf_report(analyses: list[dict], anomalies: list[dict], output_path
                 (t("fields.encrypted"), t("fields.yes") if a.get("chiffre") else t("fields.no")),
             ]
 
-        field_data = [[Paragraph(f"<b>{k}</b>", s_field), Paragraph(v, s_field)] for k, v in fields]
+        field_data = [[Paragraph(_pdf_bold(k), s_field), Paragraph(_pdf_escape(v), s_field)] for k, v in fields]
         ft = RLTable(field_data, colWidths=[4.5 * cm, 12 * cm], hAlign="LEFT")
         ft.setStyle(TableStyle([
             ("FONTSIZE", (0, 0), (-1, -1), 8),
@@ -863,15 +928,15 @@ def generate_pdf_report(analyses: list[dict], anomalies: list[dict], output_path
     # ── Section 3 : Cross analysis ──
     docx_analyses = [a for a in analyses if a["type"] == "DOCX"]
     if docx_analyses:
-        story.append(Paragraph(f"3. {t('sections.cross_analysis')}", s_heading))
+        story.append(Paragraph(f"3. {_pdf_escape(t('sections.cross_analysis'))}", s_heading))
 
         createurs = ", ".join(set(a.get("createur", "") for a in docx_analyses))
         modificateurs = ", ".join(set(a.get("dernier_modificateur", "") for a in docx_analyses))
         story.append(Paragraph(
-            f"<b>{t('cross.common_creator')} :</b> {createurs} &nbsp;|&nbsp; "
-            f"<b>{t('cross.modifiers')} :</b> {modificateurs}", s_body))
+            f"{_pdf_bold(t('cross.common_creator') + ' :')} {_pdf_escape(createurs)} &nbsp;|&nbsp; "
+            f"{_pdf_bold(t('cross.modifiers') + ' :')} {_pdf_escape(modificateurs)}", s_body))
 
-        story.append(Paragraph(f"<b>{t('cross.editing_timeline')} :</b>", s_body))
+        story.append(Paragraph(_pdf_bold(t("cross.editing_timeline") + " :"), s_body))
         mods = []
         for a in docx_analyses:
             dt = parse_iso_date(a.get("date_modification", ""))
@@ -906,7 +971,7 @@ def generate_pdf_report(analyses: list[dict], anomalies: list[dict], output_path
 
     has_pairs = any(len(v) == 2 for v in pairs.values())
     if has_pairs:
-        story.append(Paragraph(f"4. {t('sections.comparison')}", s_heading))
+        story.append(Paragraph(f"4. {_pdf_escape(t('sections.comparison'))}", s_heading))
 
         comp_data = [[t("comparison.document"), t("comparison.docx_modified"), t("comparison.pdf_created"), t("comparison.delay"), t("comparison.pdf_method")]]
         for base in sorted(pairs.keys()):
@@ -948,14 +1013,14 @@ def generate_pdf_report(analyses: list[dict], anomalies: list[dict], output_path
 
     # ── Section 5 : Anomalies ──
     section_num = 5 if has_pairs else 4
-    story.append(Paragraph(f"{section_num}. {t('sections.anomalies')}", s_heading))
+    story.append(Paragraph(f"{section_num}. {_pdf_escape(t('sections.anomalies'))}", s_heading))
 
     sev_haute = t("severity.haute")
     sev_moyenne = t("severity.moyenne")
     sev_info = t("severity.info")
 
     if not anomalies:
-        story.append(Paragraph(t("anomalies.no_anomalies"), s_body))
+        story.append(Paragraph(_pdf_escape(t("anomalies.no_anomalies")), s_body))
     else:
         sev_order = {sev_haute: 0, sev_moyenne: 1, sev_info: 2}
         style_map = {sev_haute: s_alert_haute, sev_moyenne: s_alert_moyenne, sev_info: s_alert_info}
@@ -964,39 +1029,39 @@ def generate_pdf_report(analyses: list[dict], anomalies: list[dict], output_path
         for a in sorted(anomalies, key=lambda x: sev_order.get(x["severite"], 3)):
             color = color_map.get(a["severite"], "#666")
             text = (
-                f'<font color="{color}"><b>● [{a["severite"]}] {a["type"]}</b></font><br/>'
-                f'<font size="8"><b>{t("anomalies.documents_label")} :</b> {a["document"]}</font><br/>'
-                f'<font size="8">{a["detail"]}</font>'
+                f'<font color="{color}">{_pdf_bold("● [" + a["severite"] + "] " + a["type"])}</font><br/>'
+                f'<font size="8">{_pdf_bold(t("anomalies.documents_label") + " :")} {_pdf_escape(a["document"])}</font><br/>'
+                f'<font size="8">{_pdf_escape(a["detail"])}</font>'
             )
             story.append(Paragraph(text, style_map.get(a["severite"], s_body)))
 
     # ── Section 6 : Conclusions ──
     section_num += 1
-    story.append(Paragraph(f"{section_num}. {t('sections.conclusions')}", s_heading))
+    story.append(Paragraph(f"{section_num}. {_pdf_escape(t('sections.conclusions'))}", s_heading))
 
     conclusions = _generate_conclusions(analyses, anomalies)
     for c in conclusions:
-        story.append(Paragraph(f"• {c}", s_conclusion))
+        story.append(Paragraph(f"• {_pdf_escape(c)}", s_conclusion))
 
     # ── Section 7 : Glossary ──
     glossary = _translations.get("glossary", [])
     if glossary:
         section_num += 1
-        story.append(Paragraph(f"{section_num}. {t('sections.glossary')}", s_heading))
+        story.append(Paragraph(f"{section_num}. {_pdf_escape(t('sections.glossary'))}", s_heading))
 
         s_glossaire_terme = ParagraphStyle("GlossaireTerm", parent=styles["Normal"], fontSize=9.5, leading=13, spaceBefore=8, spaceAfter=2, textColor=colors.HexColor("#1a1a2e"), fontName="Helvetica-Bold")
         s_glossaire_def = ParagraphStyle("GlossaireDef", parent=styles["Normal"], fontSize=8.5, leading=12, leftIndent=12, spaceAfter=4, textColor=colors.HexColor("#444444"))
 
         for entry in glossary:
-            story.append(Paragraph(entry["term"], s_glossaire_terme))
-            story.append(Paragraph(entry["definition"], s_glossaire_def))
+            story.append(Paragraph(_pdf_escape(entry["term"]), s_glossaire_terme))
+            story.append(Paragraph(_pdf_escape(entry["definition"]), s_glossaire_def))
 
     # ── Footer ──
     story.append(Spacer(1, 1 * cm))
     story.append(HRFlowable(width="100%", thickness=0.5, color=colors.HexColor("#cccccc")))
     story.append(Paragraph(
         f'<font size="7" color="#999999">'
-        f'{t("report.generated_by")} — {datetime.now().strftime("%d/%m/%Y %H:%M")}'
+        f'{_pdf_escape(t("report.generated_by"))} — {datetime.now().strftime("%d/%m/%Y %H:%M")}'
         f"</font>", styles["Normal"]))
 
     doc.build(story)
@@ -1034,10 +1099,10 @@ def print_rich_report(analyses: list[dict], anomalies: list[dict]):
     if anomalies:
         console.print()
         anomaly_table = Table(title=t("sections.anomalies"), show_lines=True)
-        anomaly_table.add_column("Sév.", style="bold", width=8)
+        anomaly_table.add_column(t("fields.severity_short"), style="bold", width=8)
         anomaly_table.add_column(t("fields.type"), style="cyan", width=18)
         anomaly_table.add_column(t("anomalies.documents_label"), width=25)
-        anomaly_table.add_column("Détail", max_width=50)
+        anomaly_table.add_column(t("fields.detail"), max_width=50)
 
         sev_order = {sev_haute: 0, sev_moyenne: 1, sev_info: 2}
         for a in sorted(anomalies, key=lambda x: sev_order.get(x["severite"], 3)):
@@ -1050,14 +1115,16 @@ def print_rich_report(analyses: list[dict], anomalies: list[dict]):
 
 
 def main():
-    # Pre-parse --lang to load translations before argparse uses them
-    lang = "fr"
+    # Pre-parse --lang to load translations before argparse uses them.
+    # Support both "--lang en" and "--lang=en" so help/error text uses the requested locale.
+    lang = detect_system_language()
     for i, arg in enumerate(os.sys.argv):
         if arg == "--lang" and i + 1 < len(os.sys.argv):
             lang = os.sys.argv[i + 1]
             break
-    else:
-        lang = detect_system_language()
+        if arg.startswith("--lang="):
+            lang = arg.split("=", 1)[1]
+            break
 
     load_translations(lang)
 
